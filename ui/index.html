@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>变速电子谱架 · 流式回放</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --ink: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --hot: #f0883e;
+    --good: #3fb950;
+    --line: #30363d;
+    font-synthesis: none;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.45 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  header {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  h1 { font-size: 17px; margin: 0; font-weight: 650; }
+  .pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: .08em;
+  }
+  .pill[data-state="playing"] { color: var(--good); border-color: var(--good); }
+  .pill[data-state="paused"], .pill[data-state="cut"] { color: var(--hot); border-color: var(--hot); }
+  .pill[data-state="streaming"] { color: var(--accent); border-color: var(--accent); }
+  main {
+    display: grid;
+    grid-template-columns: minmax(320px, 1fr) minmax(0, 2fr);
+    gap: 16px;
+    padding: 16px 20px 28px;
+    align-items: start;
+  }
+  section.panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  .live {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    padding: 18px 20px;
+    border: 1px solid var(--accent);
+    border-radius: 12px;
+    background: linear-gradient(180deg, rgba(88,166,255,.10), rgba(88,166,255,.02));
+  }
+  .badge-beat {
+    font-size: 46px;
+    font-weight: 750;
+    letter-spacing: -.02em;
+    line-height: 1;
+  }
+  .badge-sep { font-size: 26px; color: var(--muted); }
+  .badge-time {
+    font-size: 40px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    line-height: 1;
+  }
+  .live .caption { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .metrics {
+    margin-left: auto;
+    display: grid;
+    grid-template-columns: repeat(2, auto);
+    gap: 4px 18px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .metrics b { color: var(--ink); font-size: 14px; font-variant-numeric: tabular-nums; }
+  h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td.num { text-align: right; font-weight: 650; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; position: sticky; top: 0; background: var(--panel); }
+  tr.active td { background: rgba(240,136,62,.14); }
+  tr.active td:first-child { box-shadow: inset 3px 0 0 var(--hot); }
+  .scroll { max-height: 340px; overflow: auto; }
+  .controls { display: flex; flex-direction: column; gap: 10px; }
+  .controls textarea {
+    width: 100%; min-height: 150px; resize: vertical;
+    background: #0b0f14; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 8px; padding: 10px;
+    font: inherit; font-size: 12.5px;
+  }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button {
+    background: #21262d; color: var(--ink); border: 1px solid var(--line);
+    border-radius: 7px; padding: 7px 13px; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: 650; }
+  input[type="number"] {
+    width: 74px; background: #0b0f14; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; font: inherit;
+  }
+  label { color: var(--muted); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
+  .hint { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>变速电子谱架 · 流式回放</h1>
+  <span id="state-pill" class="pill" data-state="idle">idle</span>
+  <span class="hint">同一屏：拍号位置 ↔ 真实播放时刻</span>
+</header>
+
+<main>
+  <section class="live" id="position-badge">
+    <div>
+      <div class="caption">当前拍位</div>
+      <div class="badge-beat" id="badge-beat">拍 0</div>
+    </div>
+    <div class="badge-sep">@</div>
+    <div>
+      <div class="caption">真实播放时刻</div>
+      <div class="badge-time" id="badge-time">00:00:00.000</div>
+    </div>
+    <div class="metrics">
+      <span>已收字节<br /><b id="metric-bytes">0</b></span>
+      <span>已喂字节<br /><b id="metric-chunk">0</b></span>
+      <span>变速点<br /><b id="metric-tempos">0</b></span>
+      <span>落拍<br /><b id="metric-hits">0</b></span>
+      <span>截断缓存<br /><b id="metric-buffered">0</b></span>
+    </div>
+  </section>
+
+  <section class="panel controls">
+    <h2>流式传输</h2>
+    <textarea id="score-input" spellcheck="false"></textarea>
+    <div class="row">
+      <label>分段字节 <input id="chunk-size" type="number" min="1" value="48" /></label>
+      <label>截断位置 % <input id="cut-fraction" type="number" min="1" max="99" value="63" /></label>
+    </div>
+    <div class="row">
+      <button id="btn-start" class="primary">分段回放</button>
+      <button id="btn-fast">整谱直读</button>
+      <button id="btn-pause">暂停 / 继续</button>
+      <button id="btn-cut">任意字节截断续传</button>
+      <button id="btn-reset">重置</button>
+    </div>
+    <div class="row">
+      <label>游标定位 <input id="scrub" type="range" min="0" max="1000" value="0" style="width:auto;flex:1" /></label>
+    </div>
+    <div class="hint">暂停时音频与谱面游标一起冻结；截断处未收全的变速指令不会改变已定拍位。</div>
+  </section>
+
+  <section class="panel" style="grid-column:1">
+    <h2>变速点 · 拍号 → 真实时刻</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>拍号</th><th>真实时刻</th><th>速度</th></tr></thead>
+        <tbody id="tempo-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" style="grid-column:2">
+    <h2>落拍 · 并发事件同拍并列</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>拍号</th><th>真实时刻</th><th>事件</th></tr></thead>
+        <tbody id="hit-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
