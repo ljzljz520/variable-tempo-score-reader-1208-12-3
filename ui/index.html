@@ -81,6 +81,13 @@
     color: var(--accent);
     line-height: 1;
   }
+  .badge-frame {
+    font-size: 34px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--good);
+    line-height: 1;
+  }
   .live .caption { color: var(--muted); font-size: 12px; margin-top: 6px; }
   .metrics {
     margin-left: auto;
@@ -119,6 +126,38 @@
   }
   label { color: var(--muted); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
   .hint { color: var(--muted); font-size: 12px; }
+  .projection {
+    grid-column: 1 / -1;
+    display: flex;
+    gap: 18px;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 16px 20px;
+    border: 1px solid var(--good);
+    border-radius: 12px;
+    background: linear-gradient(180deg, rgba(63,185,80,.10), rgba(63,185,80,.02));
+  }
+  .projection .card-text {
+    font-size: 34px;
+    font-weight: 750;
+    letter-spacing: .01em;
+    line-height: 1.1;
+  }
+  .projection .card-meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .projection .frame-badge {
+    font-size: 30px;
+    font-weight: 700;
+    color: var(--good);
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  .projection .next { margin-left: auto; text-align: right; }
+  .projection .next .card-text { font-size: 18px; font-weight: 600; color: var(--muted); }
+  td.state-projected { color: var(--good); }
+  td.state-awaiting-tempo { color: var(--hot); }
+  td.state-awaiting-hit, td.state-missing-hit { color: #d29922; }
+  tr.encore-ready td:first-child { box-shadow: inset 3px 0 0 var(--good); }
+  tr.encore-blocked td:first-child { box-shadow: inset 3px 0 0 var(--hot); }
 </style>
 </head>
 <body>
@@ -139,12 +178,35 @@
       <div class="caption">真实播放时刻</div>
       <div class="badge-time" id="badge-time">00:00:00.000</div>
     </div>
+    <div>
+      <div class="caption">投影画格</div>
+      <div class="badge-frame" id="badge-frame">F0</div>
+    </div>
     <div class="metrics">
       <span>已收字节<br /><b id="metric-bytes">0</b></span>
       <span>已喂字节<br /><b id="metric-chunk">0</b></span>
       <span>变速点<br /><b id="metric-tempos">0</b></span>
       <span>落拍<br /><b id="metric-hits">0</b></span>
+      <span>词卡<br /><b id="metric-lyrics">0</b></span>
+      <span>待投<br /><b id="metric-pending">0</b></span>
       <span>截断缓存<br /><b id="metric-buffered">0</b></span>
+    </div>
+  </section>
+
+  <section class="projection" id="projection-live">
+    <div>
+      <div class="caption">当前字幕（实际落帧）</div>
+      <div class="card-text" id="proj-text">—</div>
+      <div class="card-meta" id="proj-meta">尚未到第一张词卡</div>
+    </div>
+    <div>
+      <div class="caption">当前画格</div>
+      <div class="frame-badge" id="proj-frame">F0</div>
+    </div>
+    <div class="next">
+      <div class="caption">下一张词卡</div>
+      <div class="card-text" id="proj-next-text">—</div>
+      <div class="card-meta" id="proj-next-meta">&nbsp;</div>
     </div>
   </section>
 
@@ -160,12 +222,24 @@
       <button id="btn-fast">整谱直读</button>
       <button id="btn-pause">暂停 / 继续</button>
       <button id="btn-cut">任意字节截断续传</button>
+      <button id="btn-jump-encore2">跳到第二次返场（缺拍速）</button>
+      <button id="btn-drop-tempo">补入迟到拍速</button>
       <button id="btn-reset">重置</button>
     </div>
     <div class="row">
       <label>游标定位 <input id="scrub" type="range" min="0" max="1000" value="0" style="width:auto;flex:1" /></label>
     </div>
-    <div class="hint">暂停时音频与谱面游标一起冻结；截断处未收全的变速指令不会改变已定拍位。</div>
+    <div class="hint">暂停时音频与谱面游标一起冻结；截断处未收全的变速指令或返场词卡都不会提前投出。跳到第二次返场后可补入迟到拍速：只解锁受影响的词卡，已投出的卡不重排。</div>
+  </section>
+
+  <section class="panel" style="grid-column:1 / -1">
+    <h2>可交接 · 返场清单（词卡按词序，含暂停项）</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>返场</th><th>词序</th><th>词卡</th><th>落帧</th><th>真实时刻</th><th>状态</th></tr></thead>
+        <tbody id="handoff-body"></tbody>
+      </table>
+    </div>
   </section>
 
   <section class="panel" style="grid-column:1">
@@ -184,6 +258,16 @@
       <table>
         <thead><tr><th>拍号</th><th>真实时刻</th><th>事件</th></tr></thead>
         <tbody id="hit-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" style="grid-column:1 / -1">
+    <h2>词卡 · 拍号 → 实际落帧（当前屏高亮）</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>返场</th><th>词序</th><th>词卡</th><th>拍号</th><th>落帧</th><th>真实时刻</th></tr></thead>
+        <tbody id="lyric-body"></tbody>
       </table>
     </div>
   </section>

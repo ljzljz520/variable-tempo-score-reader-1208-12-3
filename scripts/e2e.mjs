@@ -57,11 +57,13 @@ try {
   await waitDone();
   const chunkTempo = await rows('#tempo-body');
   const chunkHits = await rows('#hit-body');
+  const chunkLyrics = await rows('#lyric-body');
 
   await page.click('#btn-cut');
   await waitDone();
   const cutTempo = await rows('#tempo-body');
   const cutHits = await rows('#hit-body');
+  const cutLyrics = await rows('#lyric-body');
 
   const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   if (!eq(wholeTempo, chunkTempo)) failures.push('tempo rows differ: whole vs chunked');
@@ -73,6 +75,68 @@ try {
   if (concurrent.length !== 2) failures.push('concurrent same-beat pair missing');
   if (concurrent[0]?.split('|')[1]?.trim() !== concurrent[1]?.split('|')[1]?.trim()) {
     failures.push('concurrent pair resolve to different times');
+  }
+
+  // Projection: the four 720p preview windows share one show clock. Each lyric
+  // row is (返场 | 词序 | 词卡 | 拍号 | 落帧 | 真实时刻). Whole vs chunked vs
+  // cut/resume must agree on every landing frame.
+  const wholeLyrics = await rows('#lyric-body');
+  if (wholeLyrics.length === 0) failures.push('no lyric rows painted');
+  const frameOf = (r) => r.split('|')[4]?.trim();
+  const keyOf = (r) => `${r.split('|')[0]?.trim()}#${r.split('|')[1]?.trim()}`;
+  const framesOf = (rs) => rs.map((r) => `${keyOf(r)}=${frameOf(r)}`);
+  if (!eq(framesOf(wholeLyrics), framesOf(chunkLyrics))) {
+    failures.push('subtitle frames differ: whole vs chunked');
+  }
+  if (!eq(framesOf(wholeLyrics), framesOf(cutLyrics))) {
+    failures.push('subtitle frames differ: whole vs cut/resume');
+  }
+  // Handoff list: three encores in number order, all cards present.
+  const handoff = await rows('#handoff-body');
+  const handoffNumbers = [
+    ...new Set(
+      handoff
+        .map((r) => r.split('|')[0]?.trim())
+        .filter((v) => v && v.startsWith('返')),
+    ),
+  ];
+  if (!eq(handoffNumbers, ['返 1', '返 2', '返 3'])) {
+    failures.push(`handoff encores not in number order: ${handoffNumbers.join(',')}`);
+  }
+
+  // Rehearsal: jump into encore 2 with the late tempo missing, then stream it.
+  await page.click('#btn-jump-encore2');
+  await page.waitForFunction(
+    () => document.querySelector('#state-pill').textContent === 'paused',
+    undefined,
+    { timeout: 10_000 },
+  );
+  const blocked = await page.$$eval('#handoff-body tr.encore-blocked', (rs) => rs.length);
+  const pendingBefore = Number(await page.textContent('#metric-pending'));
+  if (blocked === 0) failures.push('jump to encore 2 did not block any encore');
+  if (!(pendingBefore > 0)) failures.push('jump to encore 2 did not pause any card');
+
+  // Capture already-projected frames; the late tempo must not move them.
+  const beforeFrames = framesOf(await rows('#lyric-body'));
+  await page.click('#btn-drop-tempo');
+  await page.waitForFunction(
+    () => Number(document.querySelector('#metric-pending').textContent) === 0,
+    undefined,
+    { timeout: 10_000 },
+  );
+  const afterFrames = framesOf(await rows('#lyric-body'));
+  const beforeSet = new Set(beforeFrames);
+  const moved = afterFrames.filter((f) => {
+    const key = f.split('=')[0];
+    const old = beforeFrames.find((b) => b.split('=')[0] === key);
+    return old !== undefined && old !== f && beforeSet.has(old);
+  });
+  if (moved.length > 0) {
+    failures.push(`late tempo moved already-projected cards: ${moved[0]}`);
+  }
+  const allRows = await rows('#lyric-body');
+  if (allRows.length !== 9) {
+    failures.push(`expected 9 projected lyric rows after late tempo, got ${allRows.length}`);
   }
 
   // Pause must freeze both the cursor and the input feed.

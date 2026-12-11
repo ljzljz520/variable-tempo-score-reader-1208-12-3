@@ -1,5 +1,5 @@
 /**
- * Streaming tempo engine.
+ * Streaming tempo engine with projection subtitles.
  *
  * Domain invariants:
  *  - Tempo declarations become effective in non-decreasing tick order.
@@ -7,10 +7,20 @@
  *    segment, so the last one governs the following segment.
  *  - A point's `startMs` is fixed the moment the complete record is applied.
  *    Incomplete records never reach this class (see NdjsonStream).
+ *  - A lyric card is projected to an immutable frame exactly when its pinned
+ *    hit settles. Later tempo declarations can never move it, even when the
+ *    card text is identical to another encore's.
  */
 
+import { frameAtMs, assertFrameRate, DEFAULT_FPS } from './frames.ts';
 import type {
+  EncoreEvent,
+  EncoreHandoff,
+  HandoffCard,
   HitEvent,
+  LyricState,
+  PendingLyric,
+  ProjectedLyric,
   ResolvedHit,
   ScoreEvent,
   Snapshot,
@@ -79,19 +89,46 @@ class HitHeap {
     }
     return top;
   }
+
+  /** Snapshot of the ids still pending (used only when lyric tracking starts). */
+  pendingIds(): number[] {
+    return this.a.map((h) => h.id);
+  }
 }
 
 function less(x: PendingHit, y: PendingHit): boolean {
   return x.tick < y.tick || (x.tick === y.tick && x.seq < y.seq);
 }
 
+/** Mutable internal lyric card. Projection fields are written exactly once. */
+interface LyricCard {
+  encoreId: number;
+  encoreNumber: number;
+  index: number;
+  text: string;
+  hitId: number;
+  state: LyricState;
+  tick?: number;
+  ms?: number;
+  frame?: number;
+}
+
+interface EncoreMeta {
+  id: number;
+  number: number;
+  cards: LyricCard[];
+}
+
 export interface EngineOptions {
   /** Tempo assumed before the first declaration; defaults to 120 qpm. */
   initialBpm?: number;
+  /** Display frame rate used to place lyric cards; defaults to 24 fps. */
+  framesPerSecond?: number;
 }
 
 export class TempoEngine {
   private readonly initialBpm: number;
+  private readonly fps: number;
   private points: TempoPoint[] = [];
   private lastTempoTick = 0;
   private lastBpm: number;
@@ -103,6 +140,24 @@ export class TempoEngine {
   private settledTick = Number.NEGATIVE_INFINITY;
 
   private done = false;
+
+  // --- Projection subtitles -------------------------------------------------
+  private cards: LyricCard[] = [];
+  private readonly encores: EncoreMeta[] = [];
+  private readonly cardsByHitId = new Map<number, LyricCard[]>();
+
+  /**
+   * Hit-id bookkeeping is activated by the first encore record. Scores without
+   * lyrics (e.g. the 1.2M-event throughput benchmark) pay nothing for it.
+   */
+  private hitIndexActive = false;
+  private readonly settledHitById = new Map<number, { tick: number; ms: number }>();
+  private readonly declaredHitIds = new Set<number>();
+
+  private lyricsView: readonly ProjectedLyric[] | null = null;
+  private pendingView: readonly PendingLyric[] | null = null;
+  private encoresView: readonly EncoreHandoff[] | null = null;
+  private cardsDirty = false;
 
   /** Cached snapshots; invalidated only when their shape changes. */
   private pointsView: readonly TempoPoint[] | null = null;
@@ -116,6 +171,7 @@ export class TempoEngine {
     }
     this.initialBpm = bpm;
     this.lastBpm = bpm;
+    this.fps = assertFrameRate(opts.framesPerSecond ?? DEFAULT_FPS);
   }
 
   get tempoCount(): number {
@@ -134,6 +190,10 @@ export class TempoEngine {
     return this.done;
   }
 
+  get framesPerSecond(): number {
+    return this.fps;
+  }
+
   /** Apply already-complete score records. */
   apply(events: readonly ScoreEvent[]): void {
     for (let i = 0; i < events.length; i++) this.applyOne(events[i]);
@@ -143,8 +203,10 @@ export class TempoEngine {
     if (this.done) throw new Error('cannot apply events after end()');
     if (ev.kind === 'tempo') {
       this.addTempo(ev);
-    } else {
+    } else if (ev.kind === 'hit') {
       this.addHit(ev);
+    } else {
+      this.addEncore(ev);
     }
   }
 
@@ -183,7 +245,83 @@ export class TempoEngine {
     // it (or the stream ends).
     this.hits.push({ tick: ev.tick, seq: this.hitSeq, id: ev.id });
     this.hitSeq++;
+    if (this.hitIndexActive) {
+      this.declaredHitIds.add(ev.id);
+      const waiting = this.cardsByHitId.get(ev.id);
+      if (waiting) {
+        for (const card of waiting) {
+          if (card.state === 'awaiting-hit') card.state = 'awaiting-tempo';
+        }
+        this.cardsDirty = true;
+      }
+    }
     this.settleResolvable();
+  }
+
+  private addEncore(ev: EncoreEvent): void {
+    if (this.encores.some((e) => e.id === ev.id)) {
+      throw new Error(`duplicate encore id ${ev.id}`);
+    }
+    this.ensureHitIndex();
+    const meta: EncoreMeta = { id: ev.id, number: ev.number, cards: [] };
+    ev.lyrics.forEach((spec, index) => {
+      const card: LyricCard = {
+        encoreId: ev.id,
+        encoreNumber: ev.number,
+        index,
+        text: spec.text,
+        hitId: spec.hitId,
+        state: 'awaiting-hit',
+      };
+      const settled = this.settledHitById.get(spec.hitId);
+      if (settled) {
+        this.projectCard(card, settled.tick, settled.ms);
+      } else {
+        // A declared-but-unsettled hit is waiting for the tempo grid to reach
+        // its tick; an undeclared hit has not arrived yet.
+        card.state = this.declaredHitIds.has(spec.hitId)
+          ? 'awaiting-tempo'
+          : 'awaiting-hit';
+        let list = this.cardsByHitId.get(spec.hitId);
+        if (!list) {
+          list = [];
+          this.cardsByHitId.set(spec.hitId, list);
+        }
+        list.push(card);
+      }
+      meta.cards.push(card);
+      this.cards.push(card);
+    });
+    this.encores.push(meta);
+    this.cardsDirty = true;
+  }
+
+  /** Lazily build the id → hit maps the first time an encore is applied. */
+  private ensureHitIndex(): void {
+    if (this.hitIndexActive) return;
+    this.hitIndexActive = true;
+    for (const r of this.resolved) {
+      this.settledHitById.set(r.id, { tick: r.tick, ms: r.ms });
+      this.declaredHitIds.add(r.id);
+    }
+    for (const id of this.hits.pendingIds()) this.declaredHitIds.add(id);
+  }
+
+  private projectCard(card: LyricCard, tick: number, ms: number): void {
+    card.state = 'projected';
+    card.tick = tick;
+    card.ms = ms;
+    card.frame = frameAtMs(ms, this.fps);
+    this.cardsDirty = true;
+  }
+
+  private projectCardsFor(hitId: number, tick: number, ms: number): void {
+    const list = this.cardsByHitId.get(hitId);
+    if (!list) return;
+    for (const card of list) {
+      if (card.state !== 'projected') this.projectCard(card, tick, ms);
+    }
+    this.cardsByHitId.delete(hitId);
   }
 
   /**
@@ -195,13 +333,13 @@ export class TempoEngine {
       const top = this.hits.peek()!;
       if (top.tick > this.settledTick) break;
       this.hits.pop();
-      this.resolved.push({
-        seq: top.seq,
-        id: top.id,
-        tick: top.tick,
-        ms: this.timeAtTick(top.tick),
-      });
+      const ms = this.timeAtTick(top.tick);
+      this.resolved.push({ seq: top.seq, id: top.id, tick: top.tick, ms });
       this.hitsDirty = true;
+      if (this.hitIndexActive) {
+        this.settledHitById.set(top.id, { tick: top.tick, ms });
+        this.projectCardsFor(top.id, top.tick, ms);
+      }
     }
   }
 
@@ -217,6 +355,15 @@ export class TempoEngine {
       a.tick !== b.tick ? a.tick - b.tick : a.seq - b.seq,
     );
     this.hitsDirty = true;
+    // Any card whose hit never appeared is permanently missing; it stays in
+    // the handoff list as paused rather than being silently dropped.
+    for (const card of this.cards) {
+      if (card.state === 'projected') continue;
+      const settled = this.settledHitById.get(card.hitId);
+      if (settled) this.projectCard(card, settled.tick, settled.ms);
+      else card.state = 'missing-hit';
+    }
+    this.cardsDirty = true;
   }
 
   /** Real time (ms) of a tick under the tempo grid known so far. */
@@ -280,14 +427,118 @@ export class TempoEngine {
     return this.hits.size;
   }
 
+  /** Projected subtitle cards in playback order: (ms, encore, line). */
+  projectedLyrics(): readonly ProjectedLyric[] {
+    if (this.lyricsView === null || this.cardsDirty) {
+      const out: ProjectedLyric[] = [];
+      for (const c of this.cards) {
+        if (c.state !== 'projected') continue;
+        out.push({
+          encoreId: c.encoreId,
+          encoreNumber: c.encoreNumber,
+          index: c.index,
+          text: c.text,
+          hitId: c.hitId,
+          tick: c.tick!,
+          ms: c.ms!,
+          frame: c.frame!,
+        });
+      }
+      out.sort(
+        (a, b) =>
+          a.ms - b.ms ||
+          a.encoreNumber - b.encoreNumber ||
+          a.index - b.index ||
+          a.encoreId - b.encoreId,
+      );
+      this.lyricsView = Object.freeze(out);
+      this.pendingView = null;
+      this.encoresView = null;
+      this.cardsDirty = false;
+    }
+    return this.lyricsView;
+  }
+
+  /** Cards paused behind a missing tempo or missing hit, in encore order. */
+  pendingLyrics(): readonly PendingLyric[] {
+    this.projectedLyrics();
+    if (this.pendingView === null) {
+      const out: PendingLyric[] = [];
+      for (const e of this.sortedEncores()) {
+        for (const c of e.cards) {
+          if (c.state === 'projected') continue;
+          out.push({
+            encoreId: c.encoreId,
+            encoreNumber: c.encoreNumber,
+            index: c.index,
+            text: c.text,
+            hitId: c.hitId,
+            state: c.state as Exclude<LyricState, 'projected'>,
+          });
+        }
+      }
+      this.pendingView = Object.freeze(out);
+    }
+    return this.pendingView;
+  }
+
+  /** Handoff-able encore list: every card, projected or paused, in order. */
+  handoffEncores(): readonly EncoreHandoff[] {
+    this.projectedLyrics();
+    if (this.encoresView === null) {
+      const out: EncoreHandoff[] = this.sortedEncores().map((e) => {
+        let projectedCount = 0;
+        const cards: HandoffCard[] = e.cards.map((c) => {
+          const base: HandoffCard = {
+            index: c.index,
+            text: c.text,
+            hitId: c.hitId,
+            state: c.state,
+          };
+          if (c.state === 'projected') {
+            projectedCount++;
+            base.tick = c.tick;
+            base.ms = c.ms;
+            base.frame = c.frame;
+          }
+          return base;
+        });
+        return {
+          encoreId: e.id,
+          number: e.number,
+          cardCount: e.cards.length,
+          projectedCount,
+          pendingCount: e.cards.length - projectedCount,
+          cards,
+        };
+      });
+      this.encoresView = Object.freeze(out);
+    }
+    return this.encoresView;
+  }
+
+  /** Encore records ordered by encore number, ties broken by arrival. */
+  private sortedEncores(): EncoreMeta[] {
+    // Array.prototype.sort is stable; a copy keeps arrival order on ties.
+    return this.encores.slice().sort((a, b) => a.number - b.number);
+  }
+
   snapshot(bytesConsumed: number): Snapshot {
+    const lyrics = this.projectedLyrics();
+    const pendingLyrics = this.pendingLyrics();
     return {
       points: this.tempoPoints(),
       hits: this.resolvedHits(),
+      lyrics,
+      pendingLyrics,
+      encores: this.handoffEncores(),
       done: this.done,
       bytesConsumed,
       tempoCount: this.points.length,
       hitCount: this.hitSeq,
+      lyricCount: this.cards.length,
+      pendingLyricCount: pendingLyrics.length,
+      framesPerSecond: this.fps,
     };
   }
 }

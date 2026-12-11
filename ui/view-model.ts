@@ -3,7 +3,15 @@
  * the rows the UI paints. Kept DOM-free so it can be unit tested headlessly.
  */
 
-import type { Snapshot, TempoPoint } from '../src/types.ts';
+import type {
+  EncoreHandoff,
+  PendingLyric,
+  ProjectedLyric,
+  Snapshot,
+  TempoPoint,
+} from '../src/types.ts';
+import { activeLyricIndex } from '../src/projection.ts';
+import { frameAtMs } from '../src/frames.ts';
 
 /** Minimal clock surface the view needs (real clock or a frozen stand-in). */
 export interface ClockLike {
@@ -31,7 +39,58 @@ export interface HitRow {
   active: boolean;
 }
 
-export interface StandView {
+export interface LyricRow {
+  /** Stable identity: (encore number, line index), never the repeated text. */
+  key: string;
+  encoreNumber: number;
+  index: number;
+  text: string;
+  hitId: number;
+  beatLabel: string;
+  timeLabel: string;
+  /** 0-based display frame the subtitle actually triggers on, e.g. "F392". */
+  frameLabel: string;
+  /** Highlighted when this card is the one on screen at the cursor. */
+  active: boolean;
+}
+
+export interface HandoffCardRow {
+  index: number;
+  text: string;
+  hitId: number;
+  state: string;
+  frameLabel: string;
+  timeLabel: string;
+}
+
+export interface HandoffEncoreRow {
+  number: number;
+  cardCount: number;
+  projectedCount: number;
+  pendingCount: number;
+  ready: boolean;
+  cards: HandoffCardRow[];
+}
+
+export interface ProjectionView {
+  /** Card on screen at the cursor, or null before the first card. */
+  active: LyricRow | null;
+  /** Next card to trigger, or null. */
+  next: LyricRow | null;
+  /** Current display frame at the cursor, e.g. "F392". */
+  cursorFrame: string;
+  /** Numeric current display frame. */
+  cursorFrameNumber: number;
+  /** Flips until the next card triggers; null once none remain. */
+  nextInFrames: number | null;
+  lyrics: LyricRow[];
+  pending: readonly PendingLyric[];
+  handoff: HandoffEncoreRow[];
+  lyricCount: number;
+  pendingCount: number;
+}
+
+export interface StandView extends ProjectionView {
   state: string;
   cursorBeat: string;
   cursorTime: string;
@@ -43,6 +102,7 @@ export interface StandView {
   hitCount: number;
   done: boolean;
   bufferedBytes: number;
+  framesPerSecond: number;
 }
 
 export function formatMs(ms: number): string {
@@ -62,6 +122,14 @@ function fmtBeat(tick: number): string {
   return Number.isInteger(tick) ? String(tick) : tick.toFixed(2).replace(/\.?0+$/, '');
 }
 
+function fmtFrame(frame: number): string {
+  return `F${frame}`;
+}
+
+function lyricKey(encoreNumber: number, index: number): string {
+  return `${encoreNumber}:${index}`;
+}
+
 export function buildView(
   snapshot: Snapshot,
   clock: ClockLike,
@@ -70,6 +138,7 @@ export function buildView(
 ): StandView {
   const songMs = clock.songMs;
   const cursorTick = clock.tick;
+  const fps = snapshot.framesPerSecond;
 
   const activeIndex = lastPointAtOrBefore(snapshot.points, songMs);
 
@@ -97,6 +166,17 @@ export function buildView(
     active: i === nextHitIndex,
   }));
 
+  const lyrics = buildLyricRows(snapshot.lyrics);
+  const onScreen = activeLyricIndex(snapshot.lyrics, songMs);
+  if (onScreen >= 0) lyrics[onScreen].active = true;
+  const activeLyric = onScreen >= 0 ? lyrics[onScreen] : null;
+  const nextLyric = onScreen + 1 < lyrics.length ? lyrics[onScreen + 1] : null;
+  const cursorFrameNumber = frameAtMs(songMs, fps);
+  const nextInFrames =
+    onScreen + 1 < snapshot.lyrics.length
+      ? Math.max(0, snapshot.lyrics[onScreen + 1].frame - cursorFrameNumber)
+      : null;
+
   const cursorTime = songMs;
   return {
     state: stateLabel,
@@ -109,7 +189,50 @@ export function buildView(
     hitCount: snapshot.hitCount,
     done: snapshot.done,
     bufferedBytes,
+    framesPerSecond: fps,
+    active: activeLyric,
+    next: nextLyric,
+    cursorFrame: fmtFrame(cursorFrameNumber),
+    cursorFrameNumber,
+    nextInFrames,
+    lyrics,
+    pending: snapshot.pendingLyrics,
+    handoff: buildHandoffRows(snapshot.encores),
+    lyricCount: snapshot.lyricCount,
+    pendingCount: snapshot.pendingLyricCount,
   };
+}
+
+function buildLyricRows(lyrics: readonly ProjectedLyric[]): LyricRow[] {
+  return lyrics.map((l) => ({
+    key: lyricKey(l.encoreNumber, l.index),
+    encoreNumber: l.encoreNumber,
+    index: l.index,
+    text: l.text,
+    hitId: l.hitId,
+    beatLabel: fmtBeat(l.tick),
+    timeLabel: formatMs(l.ms),
+    frameLabel: fmtFrame(l.frame),
+    active: false,
+  }));
+}
+
+function buildHandoffRows(encores: readonly EncoreHandoff[]): HandoffEncoreRow[] {
+  return encores.map((e) => ({
+    number: e.number,
+    cardCount: e.cardCount,
+    projectedCount: e.projectedCount,
+    pendingCount: e.pendingCount,
+    ready: e.pendingCount === 0,
+    cards: e.cards.map((c) => ({
+      index: c.index,
+      text: c.text,
+      hitId: c.hitId,
+      state: c.state,
+      frameLabel: c.frame === undefined ? '—' : fmtFrame(c.frame),
+      timeLabel: c.ms === undefined ? '—' : formatMs(c.ms),
+    })),
+  }));
 }
 
 /** Index of the last tempo point with startMs <= ms, or -1. */

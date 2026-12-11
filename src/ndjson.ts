@@ -1,11 +1,11 @@
 /**
  * Incremental NDJSON reader. A record is applied only once its terminating
  * newline has been received, so a cut through the middle of a tempo command
- * (tempo declaration, cumulative tick, or same-beat event id) yields nothing
- * until the remaining bytes arrive.
+ * (tempo declaration, cumulative tick, same-beat event id, or an encore's
+ * lyric card) yields nothing until the remaining bytes arrive.
  */
 
-import type { ScoreEvent } from './types.ts';
+import type { EncoreEvent, LyricSpec, ScoreEvent } from './types.ts';
 
 export class NdjsonStream {
   private tail = '';
@@ -80,7 +80,32 @@ export function parseScoreLine(line: string): ScoreEvent {
       tick: tickField(o),
     };
   }
+  if (kind === 'encore') {
+    return parseEncore(o);
+  }
   throw new Error(`unknown score record kind: ${String(kind)}`);
+}
+
+function parseEncore(o: Record<string, unknown>): EncoreEvent {
+  const id = intField(o, 'id', 'encore');
+  const number = intField(o, 'number', 'encore');
+  if (number < 1) throw new Error('encore.number must be >= 1');
+  const rawLyrics = o['lyrics'];
+  if (!Array.isArray(rawLyrics)) {
+    throw new Error('encore.lyrics must be an array');
+  }
+  const lyrics: LyricSpec[] = rawLyrics.map((item, i) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error(`encore.lyrics[${i}] must be a JSON object`);
+    }
+    const l = item as Record<string, unknown>;
+    const text = l['text'];
+    if (typeof text !== 'string') {
+      throw new Error(`encore.lyrics[${i}].text must be a string`);
+    }
+    return { text, hitId: intField(l, 'hitId', `encore.lyrics[${i}]`) };
+  });
+  return { kind: 'encore', id, number, lyrics };
 }
 
 function intField(o: Record<string, unknown>, name: string, kind: string): number {
